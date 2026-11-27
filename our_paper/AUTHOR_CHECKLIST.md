@@ -1,17 +1,16 @@
 # Author checklist
 
-The manuscript reports two completed evaluations. On 24 fresh witnesses, the
-standalone IR-aware reducer used fewer verifier calls than the default
-source-first `llvm-reduce` wrapper on every case. Mean instruction removal was
-8.6% versus 8.9% at a shared 32-call reducer ceiling. The hybrid missed its
-prespecified compression criterion. In 192 v3c repair trials, the strongest
-observed arm was raw structured feedback at 9 of 16 bugs with a plausible
-repair within three trials, compared with 8 for IR-aware structured feedback.
-The three prespecified repair comparisons were inconclusive. [Evidence map](EVIDENCE_MAP.md)
+The manuscript reports two completed reducer evaluations and a repair study.
+At the prespecified eight-call ceiling on 18 held-out witnesses, focused LLVM
+removed 25.6% of instructions versus 8.1% for paired reduction without trace
+seeds or path folding. Median verifier costs including the independent check
+were nine and three calls, respectively. The earlier 32-call hybrid missed
+its prespecified compression criterion. The three prespecified repair
+comparisons were inconclusive. [Evidence map](EVIDENCE_MAP.md)
 
 ## Before submission
 
-- [ ] Scope the main efficiency result to default source-first `llvm-reduce`
+- [ ] Scope the original efficiency result to default source-first `llvm-reduce`
   on the 24 fresh witnesses at the recorded stopping points. Report calls and
   instructions removed together. The 32-call reducer ceiling excludes the
   shared establishment check, diagnostic refresh, and independent recheck.
@@ -56,9 +55,9 @@ The three prespecified repair comparisons were inconclusive. [Evidence map](EVID
   [H100 replay outcome](../docs/FRESH_WITNESS_EVALUATION.md#h100-replay-outcome)
 - [x] Freeze a disjoint cohort, the focused sequential control, and the
   primary call ceiling. [Protocol](../data/fresh_witness_frontier_protocol.json)
-- [ ] Collect paired compression and call counts across the fixed ceilings.
-  Use repeated single-worker timing if elapsed time becomes a headline metric.
-  [Container commands](../docs/FRESH_WITNESS_EVALUATION.md#confirm-performance-on-unused-witnesses)
+- [x] Collect paired compression and call counts across the fixed ceilings.
+  The held-out study followed the archived schedule and all 144 outputs
+  passed postchecks. [Held-out report](../witness-comparison-frontier/report.json)
 - [ ] Check whether the reduced source still triggers a violation when passed
   through the original `opt` pipeline. Where a reference fix is available,
   also run the reduced source with the fixed compiler. Report that endpoint

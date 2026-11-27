@@ -170,6 +170,29 @@ ceiling. Failed outputs receive zero removal credit. Eight calls is the
 primary comparison, with a two-sided paired sign test and a prespecified
 five-percentage-point minimum mean gain. The other ceilings are descriptive.
 
+The [completed report](../witness-comparison-frontier/report.json) at `32068b7`
+contains 18 witnesses, with six from each tier and no reserves required. The
+verifier binary hashes match the original fresh evaluation. All 144 output
+postchecks passed. The report SHA-256 is
+`8a19e65d90ff2fc23a449920fef0a26a6986bce1123dcf097d8b2df0b4700653`.
+
+| Reducer call ceiling | Paired mean removed | Focused LLVM mean removed | Paired median calls | Focused LLVM median calls |
+|---:|---:|---:|---:|---:|
+| 4 | 8.1% | 21.9% | 3 | 5 |
+| **8** | **8.1%** | **25.6%** | **3** | **9** |
+| 16 | 8.1% | 26.5% | 3 | 17 |
+| 32 | 8.1% | 31.0% | 3 | 33 |
+
+At the primary eight-call ceiling, focused LLVM left fewer instructions on
+11 witnesses, tied on six, and left more on one. Its mean gain was 17.57
+percentage points (two-sided exact sign test p = 0.00635). Median calls
+include the independent postcheck. Focused LLVM removed more instructions on
+average at every tested ceiling. The paired method used fewer calls at its
+observed stopping points. The study does not measure cost at matched
+compression or downstream repair.
+
+#### Run and resume
+
 Run from the repository root in Bash, optionally inside `tmux new -s bc-frontier`.
 The plan needs no LLVM binaries. The full run needs the native runtime and
 can spend substantial CPU time on historical builds. It uses no GPU or model credits.
