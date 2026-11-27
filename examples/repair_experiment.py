@@ -328,8 +328,9 @@ class Model:
             raise RuntimeError(f"LAB_LLM_MODEL={self.name!r} is not served by the endpoint "
                                f"(available: {', '.join(sorted(served))}).")
 
-    def chat(self, messages: List[dict]) -> Tuple[str, dict]:
-        for attempt in range(_LLM_ATTEMPTS):
+    def chat(self, messages: List[dict], *, retry: bool = True) -> Tuple[str, dict]:
+        attempts = _LLM_ATTEMPTS if retry else 1
+        for attempt in range(attempts):
             try:
                 reservation = reserve_generation(messages, self.name, self.max_tokens)
                 generate = self.client.generate if self.backend == "vertex" else self.client.chat.completions.create
@@ -354,11 +355,11 @@ class Model:
                 # A prompt over the context limit, or a model name that is not
                 # served, fails identically on every retry. Waiting 150s to
                 # confirm that only slows the sweep down.
-                if permanent or attempt == _LLM_ATTEMPTS - 1:
+                if permanent or attempt == attempts - 1:
                     raise
                 delay = _LLM_BACKOFF[min(attempt, len(_LLM_BACKOFF) - 1)]
                 print(f"  LLM call failed ({type(e).__name__}: {e}); retrying "
-                      f"in {delay:.0f}s [attempt {attempt + 2}/{_LLM_ATTEMPTS}]",
+                      f"in {delay:.0f}s [attempt {attempt + 2}/{attempts}]",
                       file=sys.stderr)
                 time.sleep(delay)
 

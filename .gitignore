@@ -11,6 +11,7 @@ results-qwen3-v3*/
 results-devstral*/
 results-gemini*/
 results-vertex*/
+results-regression-pilot/
 witness-comparison*/
 archives/
 validation-checks/

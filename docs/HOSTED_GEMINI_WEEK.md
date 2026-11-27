@@ -1,45 +1,68 @@
 # Hosted Gemini inference with CPU LLVM validation
 
-## 2026-11-26 follow-up
+## Regression-feedback development pilot
 
-The runbook below records the November 2 Gemini 2.5 Flash plan. Google has
-deprecated that model and says requests will route to Gemini 3.5 Flash-Lite
-starting December 1, 2026. The completed v3c repair data used Gemini 3.1
-Flash-Lite via Vertex. A follow-up on AI Studio credits needs a new Gemini
-Developer API protocol and a matching prompt counter and reservation profile.
-The current guarded client accepts only the historical 2.5 Flash settings
-on the Developer API. The old cohort also includes two cases that required
-substitution in v3c. [Google's deprecation schedule](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models)
+The [pilot protocol](../data/repair_regression_pilot_protocol.json) uses
+Gemini 3.1 Flash-Lite with LOW thinking and a 16,384-token output allowance.
+Both arms continue the same archived raw-structured histories for `167627`,
+`116553`, and `173784`. Each history retains the original Alive2 witness, the
+previous proposed edits, and the original C++ excerpt. One arm receives the
+saved regression log. The other receives the failing test and FileCheck's
+expected IR patterns, variable bindings, and closest observed IR where present.
+Each bug and arm gets two one-reply continuations. These 12 cells form a
+descriptive development pilot. The archived v3c results came from Vertex.
+[Gemini 3.1 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite)
 
-To check whether the key for the credited project can list the intended
-model, run this in a foreground Bash shell from the repository root. It
-makes no generation requests. Check the project and credits separately in
-AI Studio. [Gemini 3.1 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite)
+Run these commands from the repository root in Bash. Use `tmux new -s
+bc-regression` for a detachable session. Confirm the credit balance and
+project in AI Studio. Enter that project's API key at the hidden prompt.
+`--plan` and `--list-models` make no generation requests.
 
 ```bash
-(
-  set -e
-  source "$HOME/better-compiler-runtime/env.sh"
-  unset LAB_LLM_API_LIMITS LAB_LLM_REQUEST_OPTIONS
-  read -rsp 'AI Studio API key: ' LAB_LLM_TOKEN
-  printf '\n'
-  export LAB_LLM_TOKEN
-  LAB_LLM_BACKEND=openai \
-    LAB_LLM_URL=https://generativelanguage.googleapis.com/v1beta/openai \
-    LAB_LLM_MODEL=gemini-3.1-flash-lite \
-    python3 scripts/check_llm_endpoint.py --list-models
-)
+source "$HOME/better-compiler-runtime/env.sh"
+python3 scripts/run_regression_pilot.py --plan
+
+read -rp 'AI Studio project ID: ' GEMINI_PROJECT_ID
+python3 scripts/configure_gemini_api.py --regression-pilot --project "$GEMINI_PROJECT_ID"
+source run-provenance/gemini-regression-pilot.env
+read -rsp 'AI Studio API key: ' LAB_LLM_TOKEN
+printf '\n'
+export LAB_LLM_TOKEN
+python3 scripts/check_llm_endpoint.py --list-models
 ```
 
-After wiring a budgeted Developer API profile, begin with a format probe and
-a small development pilot that includes excluded case `115575`. Compare LOW
-thinking at the v3c 8,192-token output cap and at a higher cap, such as 16,384,
-with the same edit prompt. Track truncation, applicable edits, builds, tests,
-and input, visible output, and thinking tokens. Freeze the selected setting
-before collecting outcomes on a new cohort. Both caps need their own declared
-reservation bounds. [Developer API thinking settings](https://aistudio.google.com/docs/openai#thinking)
+Check that the listing includes `gemini-3.1-flash-lite`. Then run one budgeted
+format probe. On a pass, start the pilot in the same shell:
+
+```bash
+set -o pipefail
+python3 scripts/check_llm_endpoint.py --repair-format &&
+flock -n "$HOME/better-compiler-runtime/repair.lock" \
+  python3 -u scripts/run_regression_pilot.py --build-jobs 8 \
+  2>&1 | tee -a run-provenance/repair-regression-pilot.log
+```
+
+The pilot first revalidates all three archived edits against the native LLVM
+build and checks that each still passes its reproducer and fails the selected
+FileCheck assertion. The builds can take substantial time. Once generation
+starts, a separate reservation ledger checks the prompt token count and
+reserves the declared maximum cost before each request. The probe and 12
+planned generations reserve at most about $0.40 at the specified rates. The
+local ceiling is $0.45 and covers one extra reservation. Ledger amounts are
+reservations. Check actual credit eligibility and charges in the project.
+[Pricing and thinking settings](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite#pricing) · [LOW thinking](https://aistudio.google.com/docs/openai#thinking)
+
+Detach with Ctrl-b then d. `python3 scripts/run_regression_pilot.py --status`
+reads saved progress. Resume the pilot with the same commit, profile, ledger
+and build options. Run only the `flock` command on resume, since saved replies
+and completed validation are checkpointed and the format probe already passed.
+Retain `results-regression-pilot/report.json` and the local budget ledger.
 
 ## Historical November 2 plan
+
+This section preserves the original Gemini 2.5 Flash plan. Google says
+requests for that model will route to Gemini 3.5 Flash-Lite starting December
+1, 2026. [Google's deprecation schedule](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models)
 
 Written 2026-11-02. Use this route when the H100 has less than 10 GiB free.
 It needs no vLLM process or GPU allocation. LLVM builds, Alive2, reproducers

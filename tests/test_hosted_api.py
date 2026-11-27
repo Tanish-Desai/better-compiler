@@ -213,6 +213,33 @@ def test_paid_retry_is_reserved_and_exhaustion_never_calls_provider(funded, monk
     assert len(calls) == json.loads(path.read_text())["generation_attempts"] == 2
 
 
+def test_regression_pilot_budget_reserves_one_attempt_and_accepts_only_low(funded, monkeypatch):
+    _, path = funded
+    protocol_path = PROTOCOL.with_name("repair_regression_pilot_protocol.json")
+    pilot = json.loads(protocol_path.read_bytes())
+    monkeypatch.setenv("LAB_LLM_MODEL", pilot["model"])
+    monkeypatch.setenv("LAB_LLM_MAX_TOKENS", str(pilot["max_completion_tokens"]))
+    monkeypatch.setenv("LAB_LLM_API_LIMITS", json.dumps(pilot["api_limits"]))
+    monkeypatch.setenv("LAB_LLM_REQUEST_OPTIONS", json.dumps(pilot["request_options"]))
+    calls = []
+
+    def unavailable(**kwargs):
+        calls.append(kwargs)
+        raise TimeoutError("ambiguous generation timeout")
+
+    client = SimpleNamespace(chat=SimpleNamespace(completions=SimpleNamespace(create=unavailable)))
+    monkeypatch.setitem(sys.modules, "openai", SimpleNamespace(OpenAI=lambda **kw: client))
+    with pytest.raises(TimeoutError):
+        runner.Model().chat([{"role": "user", "content": "fix"}], retry=False)
+    ledger = json.loads(path.read_text())
+    assert len(calls) == ledger["generation_attempts"] == 1
+    assert calls[0]["max_tokens"] == 16384 and calls[0]["reasoning_effort"] == "low"
+    assert ledger["reserved_micro_usd"] == 30720
+    monkeypatch.setenv("LAB_LLM_REQUEST_OPTIONS", '{"reasoning_effort":"minimal"}')
+    with pytest.raises(budget.APIBudgetError, match="No guarded Gemini"):
+        budget.reserve_generation([], pilot["model"], 16384)
+
+
 def test_budget_stop_preserves_partial_repair_without_completing_cell(funded, monkeypatch):
     from test_repair_pipeline import FakeEnvironment, args, model
     from ce.benchmark import record_is_complete
