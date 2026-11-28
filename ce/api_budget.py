@@ -15,12 +15,6 @@ from urllib.request import Request, urlopen
 
 from .llm_api import backend, endpoint_url, request_options
 
-GEMINI_DEVELOPER_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/openai"
-GUARDED_GEMINI_OPTIONS = {
-    "gemini-2.5-flash": {"reasoning_effort": "none"},
-    "gemini-3.1-flash-lite": {"reasoning_effort": "low"},
-}
-
 
 class APIBudgetError(RuntimeError):
     """Stop before another paid generation; preserve the budget ledger."""
@@ -83,9 +77,9 @@ def reserve_generation(messages: list[dict], model: str, max_tokens: int) -> dic
         from .vertex_api import VertexClient
         counter = VertexClient().count_prompt
     else:
-        if (endpoint_url() != GEMINI_DEVELOPER_ENDPOINT
-                or request_options() != GUARDED_GEMINI_OPTIONS.get(model)):
-            raise APIBudgetError("No guarded Gemini Developer API profile matches this model and thinking setting")
+        if (endpoint_url() != "https://generativelanguage.googleapis.com/v1beta/openai"
+                or model != "gemini-2.5-flash" or request_options() != {"reasoning_effort": "none"}):
+            raise APIBudgetError("This reservation profile requires Gemini 2.5 Flash with thinking disabled")
         counter = lambda messages: count_gemini_prompt(messages, model)
     if not 1 <= max_tokens <= limits["max_output_tokens"]:
         raise APIBudgetError("Completion allowance exceeds the API budget profile")

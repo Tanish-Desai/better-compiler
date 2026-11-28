@@ -170,6 +170,51 @@ def test_stage_profiles_preserve_independent_pilot_and_main_ledgers(configured, 
         configure_vertex.main(["--project", "different-project", "--out", str(paths[0]), "--runtime-env", str(runtime)])
 
 
+def test_regression_pilot_reuses_adc_with_its_own_capped_ledger(configured, monkeypatch):
+    from scripts import run_regression_pilot as pilot
+
+    _, root = configured
+    runtime = root / "runtime.env"
+    runtime.write_text("# existing runtime")
+    profile = root / "regression.env"
+    args = ["--project", "better-compiler", "--regression-pilot", "--runtime-env", str(runtime), "--out", str(profile)]
+    monkeypatch.setenv("LAB_LLM_TOKEN", "must-not-save-this")
+    assert configure_vertex.main(args) == 0
+    content = profile.read_text()
+    assert "must-not-save-this" not in content and "unset LAB_LLM_TOKEN" in content
+    assert "vertex-regression-pilot-budget.json" in content
+    assert "CLOUDSDK_CONFIG" in content and "gcloud-better-compiler" in content
+    assert '"max_usd":0.45' in content and '"thinking_level":"LOW"' in content
+
+    protocol = json.loads(pilot.PROTOCOL.read_bytes())
+    monkeypatch.delenv("LAB_LLM_TOKEN")
+    monkeypatch.setenv("LAB_LLM_MAX_TOKENS", str(protocol["max_completion_tokens"]))
+    monkeypatch.setenv("LAB_LLM_BASEMODEL_CUTOFF", protocol["base_model_cutoff"])
+    monkeypatch.setenv("LAB_LLM_API_LIMITS", json.dumps(protocol["api_limits"]))
+    monkeypatch.setenv("LAB_LLM_REQUEST_OPTIONS", json.dumps(protocol["request_options"]))
+    assert pilot.check_profile(protocol)["vertex_project"] == "better-compiler"
+    generations = []
+
+    def post(self, action, payload, timeout):
+        if action == "countTokens":
+            return {"totalTokens": 200}
+        generations.append(payload["generationConfig"])
+        raise TimeoutError("ambiguous generation failure")
+
+    monkeypatch.setattr(vertex.VertexClient, "_post", post)
+    with pytest.raises(TimeoutError):
+        runner.Model().chat([{"role": "user", "content": "fix"}], retry=False)
+    ledger = json.loads((root / "budget.json").read_bytes())
+    assert len(generations) == ledger["generation_attempts"] == 1
+    assert generations[0]["maxOutputTokens"] == 16384
+    assert generations[0]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert ledger["reserved_micro_usd"] == 30720
+
+    monkeypatch.setenv("LAB_LLM_REQUEST_OPTIONS", '{"thinking_level":"MINIMAL"}')
+    with pytest.raises(ValueError, match="frozen Vertex"):
+        pilot.check_profile(protocol)
+
+
 @pytest.mark.parametrize("filename", ["repair_v3_vertex_protocol.json", "repair_v3b_vertex_protocol.json"])
 def test_final_vertex_analysis_uses_three_comparisons_and_rejects_incomplete_cells(configured, monkeypatch, capsys, filename):
     from examples import analyze_significance as analysis

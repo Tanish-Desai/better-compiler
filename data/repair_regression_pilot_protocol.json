@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "id": "repair-regression-feedback-dev-v1",
+  "id": "repair-regression-feedback-dev-vertex-v1",
   "archive": "vertex-v3c-records.tar.gz",
   "archive_sha256": "1816300c90537d6a5c6598535b8dac51051dcea61e70d0c4552fdc820619cdb4",
   "seeds": [
@@ -25,11 +25,14 @@
   "repeat": 2,
   "replies_per_cell": 1,
   "model": "gemini-3.1-flash-lite",
+  "llm_backend": "vertex",
+  "vertex_location": "global",
+  "profile_name": "vertex-regression",
   "base_model_cutoff": "2023-12-31Z",
-  "endpoint_url": "https://generativelanguage.googleapis.com/v1beta/openai",
+  "endpoint_url_template": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models",
   "temperature": 0.8,
   "max_completion_tokens": 16384,
-  "request_options": {"reasoning_effort": "low"},
+  "request_options": {"thinking_level": "LOW"},
   "api_limits": {
     "max_prompt_tokens": 24576,
     "max_output_tokens": 16384,

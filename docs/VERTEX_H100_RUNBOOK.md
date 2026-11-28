@@ -1,5 +1,60 @@
 # Vertex repair study on the existing H100 container
 
+## Regression-feedback development pilot
+
+The [pilot protocol](../data/repair_regression_pilot_protocol.json) uses the
+completed v3c study's native Vertex endpoint and refreshable Google Application
+Default Credentials (ADC). The archived project was `better-compiler`. Gemini
+3.1 Flash-Lite uses LOW thinking and a 16,384-token output allowance. Both arms
+continue the same saved raw-structured histories for `167627`, `116553`, and
+`173784`. The last diagnostic is either the raw regression log or FileCheck's
+expected and observed IR. There are 12 one-reply continuations.
+
+Run from the repository root on H100, optionally in `tmux new -s bc-regression`.
+The last command checks the existing Vertex login through `countTokens`
+without a generation request.
+
+```bash
+source "$HOME/better-compiler-runtime/env.sh" &&
+python3 scripts/run_regression_pilot.py --plan &&
+python3 scripts/configure_vertex.py --project better-compiler --regression-pilot &&
+source run-provenance/vertex-regression-pilot.env &&
+python3 -c 'from ce.vertex_api import VertexClient; VertexClient().check_access(); print("Vertex ADC and countTokens OK")'
+```
+
+If ADC needs reauthorization, use the same credited account and project.
+Sourcing the profile selects the dedicated Google config directory used by
+the prior H100 runs. Complete the authorization in your terminal and repeat
+the access check. [Google's headless ADC login instructions](https://docs.cloud.google.com/sdk/gcloud/reference/auth/application-default/login)
+
+```bash
+gcloud auth application-default login --no-launch-browser &&
+gcloud auth application-default set-quota-project "$LAB_VERTEX_PROJECT"
+```
+
+After the access check passes, use the same shell for the format probe and
+pilot. The probe and 12 continuations reserve about $0.40 against a separate
+$0.45 local cap at standard global rates. Confirm grant eligibility and usage
+in Cloud Billing. [Vertex pricing](https://cloud.google.com/model-garden/pricing)
+
+```bash
+set -o pipefail
+python3 scripts/check_llm_endpoint.py --repair-format &&
+flock -n "$HOME/better-compiler-runtime/repair.lock" \
+  python3 -u scripts/run_regression_pilot.py --build-jobs 8 \
+  2>&1 | tee -a run-provenance/repair-regression-pilot-vertex.log
+```
+
+The runner reproduces all three saved FileCheck failures in native LLVM before
+requesting continuations. Check progress with
+`python3 scripts/run_regression_pilot.py --status`. To resume after a passing
+format probe, source the same Vertex profile and run the `flock` command with
+the same commit and settings. Replies are checkpointed before builds. Retain
+`results-regression-pilot/vertex-report.json` and
+`run-provenance/vertex-regression-pilot-budget.json`.
+
+## Original Vertex repair study
+
 **Pilot diagnosis update:** The first MINIMAL pilot failed. Its exact saved
 patch/test logs were inspected; use [VERTEX_V3B_PILOT.md](VERTEX_V3B_PILOT.md)
 for the separate LOW-thinking pilot with a refreshed original edit base.

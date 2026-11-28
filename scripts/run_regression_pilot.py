@@ -16,9 +16,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from ce.api_budget import APIBudgetError, budget_limits  # noqa: E402
-from ce.llm_api import backend, endpoint_url, request_options  # noqa: E402
+from ce.llm_api import endpoint_url, request_options  # noqa: E402
 from ce.patching import PatchFormatError, apply_edits  # noqa: E402
 from ce.regression_feedback import filecheck_failure, render_regression_feedback  # noqa: E402
+from ce.vertex_api import settings as vertex_settings  # noqa: E402
 from examples import repair_experiment as repair  # noqa: E402
 from scripts import compare_saved_witnesses as archive_tools  # noqa: E402
 from scripts.audit_sweep import feedback_after_replies  # noqa: E402
@@ -92,14 +93,17 @@ def load_seeds(protocol):
 
 
 def check_profile(protocol):
-    actual = {"endpoint_url": endpoint_url(), "model": os.environ.get("LAB_LLM_MODEL"),
+    native = vertex_settings()
+    actual = {"model": os.environ.get("LAB_LLM_MODEL"), "vertex_location": native["location"],
               "request_options": request_options(), "api_limits": budget_limits(),
               "temperature": float(os.environ.get("LAB_LLM_TEMP", "0.8")),
               "max_completion_tokens": repair.completion_token_limit(),
               "base_model_cutoff": os.environ.get("LAB_LLM_BASEMODEL_CUTOFF", "2023-12-31Z")}
-    if backend() != "openai" or any(protocol[field] != value for field, value in actual.items()):
-        raise ValueError("source the frozen Gemini Developer API regression-pilot profile")
-    return {**actual, "serving_identity": os.environ["LAB_LLM_SERVING_ID"],
+    if (any(protocol[field] != value for field, value in actual.items())
+            or endpoint_url() != protocol["endpoint_url_template"].format(project=native["project"])):
+        raise ValueError("source the frozen Vertex regression-pilot profile")
+    return {**actual, "llm_backend": "vertex", "vertex_project": native["project"],
+            "endpoint_url": endpoint_url(), "serving_identity": os.environ["LAB_LLM_SERVING_ID"],
             "ledger": str(Path(os.environ["LAB_LLM_API_LEDGER"]).resolve())}
 
 
@@ -134,7 +138,7 @@ def progress(report):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--out", type=Path, default=Path("results-regression-pilot/report.json"))
+    parser.add_argument("--out", type=Path, default=Path("results-regression-pilot/vertex-report.json"))
     parser.add_argument("--build-jobs", type=int, default=8)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--plan", action="store_true", help="validate and list saved prompts offline")
@@ -193,7 +197,7 @@ def main(argv=None):
         try:
             model.check_endpoint()
         except Exception as error:
-            raise RuntimeError(f"Gemini endpoint preflight failed ({type(error).__name__}). Check the project and key.") from error
+            raise RuntimeError(f"Vertex endpoint preflight failed: {error}") from error
         for seed in seeds:
             if seed.bug in report["seed_checks"]:
                 continue
@@ -225,7 +229,7 @@ def main(argv=None):
                             raise
                         except Exception as error:
                             status = getattr(error, "status_code", None)
-                            raise RuntimeError(f"{key}: Gemini request interrupted ({type(error).__name__}, "
+                            raise RuntimeError(f"{key}: Vertex request interrupted ({type(error).__name__}, "
                                                f"HTTP status {status}). Check the reservation ledger before resuming.") from error
                         report["cells"][key] = {"bug": seed.bug, "arm": arm, "trial": trial,
                                                 "reply": reply, "llm": stats}

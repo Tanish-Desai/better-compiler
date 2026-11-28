@@ -1,62 +1,9 @@
 # Hosted Gemini inference with CPU LLVM validation
 
-## Regression-feedback development pilot
-
-The [pilot protocol](../data/repair_regression_pilot_protocol.json) uses
-Gemini 3.1 Flash-Lite with LOW thinking and a 16,384-token output allowance.
-Both arms continue the same archived raw-structured histories for `167627`,
-`116553`, and `173784`. Each history retains the original Alive2 witness, the
-previous proposed edits, and the original C++ excerpt. One arm receives the
-saved regression log. The other receives the failing test and FileCheck's
-expected IR patterns, variable bindings, and closest observed IR where present.
-Each bug and arm gets two one-reply continuations. These 12 cells form a
-descriptive development pilot. The archived v3c results came from Vertex.
-[Gemini 3.1 Flash-Lite](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite)
-
-Run these commands from the repository root in Bash. Use `tmux new -s
-bc-regression` for a detachable session. Confirm the credit balance and
-project in AI Studio. Enter that project's API key at the hidden prompt.
-`--plan` and `--list-models` make no generation requests.
-
-```bash
-source "$HOME/better-compiler-runtime/env.sh"
-python3 scripts/run_regression_pilot.py --plan
-
-read -rp 'AI Studio project ID: ' GEMINI_PROJECT_ID
-python3 scripts/configure_gemini_api.py --regression-pilot --project "$GEMINI_PROJECT_ID"
-source run-provenance/gemini-regression-pilot.env
-read -rsp 'AI Studio API key: ' LAB_LLM_TOKEN
-printf '\n'
-export LAB_LLM_TOKEN
-python3 scripts/check_llm_endpoint.py --list-models
-```
-
-Check that the listing includes `gemini-3.1-flash-lite`. Then run one budgeted
-format probe. On a pass, start the pilot in the same shell:
-
-```bash
-set -o pipefail
-python3 scripts/check_llm_endpoint.py --repair-format &&
-flock -n "$HOME/better-compiler-runtime/repair.lock" \
-  python3 -u scripts/run_regression_pilot.py --build-jobs 8 \
-  2>&1 | tee -a run-provenance/repair-regression-pilot.log
-```
-
-The pilot first revalidates all three archived edits against the native LLVM
-build and checks that each still passes its reproducer and fails the selected
-FileCheck assertion. The builds can take substantial time. Once generation
-starts, a separate reservation ledger checks the prompt token count and
-reserves the declared maximum cost before each request. The probe and 12
-planned generations reserve at most about $0.40 at the specified rates. The
-local ceiling is $0.45 and covers one extra reservation. Ledger amounts are
-reservations. Check actual credit eligibility and charges in the project.
-[Pricing and thinking settings](https://aistudio.google.com/docs/models/gemini-3.1-flash-lite#pricing) · [LOW thinking](https://aistudio.google.com/docs/openai#thinking)
-
-Detach with Ctrl-b then d. `python3 scripts/run_regression_pilot.py --status`
-reads saved progress. Resume the pilot with the same commit, profile, ledger
-and build options. Run only the `flock` command on resume, since saved replies
-and completed validation are checkpointed and the format probe already passed.
-Retain `results-regression-pilot/report.json` and the local budget ledger.
+The AI Studio API-key route listed models and then returned HTTP 402 on the
+format probe because the project's purchased Prepay balance was depleted.
+The regression-feedback pilot uses the same Vertex ADC and Cloud project
+as the completed v3c experiment. [Current pilot commands](VERTEX_H100_RUNBOOK.md#regression-feedback-development-pilot)
 
 ## Historical November 2 plan
 
