@@ -110,7 +110,13 @@ def decode_output(output):
     return output.decode()
 
 
-def build(max_build_jobs: int, additional_cmake_args=[]):
+def build(max_build_jobs: int, additional_cmake_args=[], *, targets=()):
+    try:
+        link_jobs = int(os.environ.get("LAB_LLVM_PARALLEL_LINK_JOBS", "4"))
+    except ValueError as error:
+        raise ValueError("LAB_LLVM_PARALLEL_LINK_JOBS must be a positive integer") from error
+    if link_jobs < 1:
+        raise ValueError("LAB_LLVM_PARALLEL_LINK_JOBS must be a positive integer")
     os.makedirs(llvm_build_dir, exist_ok=True)
     log = ""
     try:
@@ -130,7 +136,7 @@ def build(max_build_jobs: int, additional_cmake_args=[]):
                 "-DLLVM_ENABLE_WARNINGS=OFF",
                 "-DLLVM_APPEND_VC_REV=OFF",
                 "-DLLVM_TARGETS_TO_BUILD='X86;RISCV;AArch64;SystemZ;Hexagon;PowerPC;NVPTX;'",
-                "-DLLVM_PARALLEL_LINK_JOBS=4",
+                f"-DLLVM_PARALLEL_LINK_JOBS={link_jobs}",
                 "-DLLVM_INCLUDE_EXAMPLES=OFF",
                 "-DLLVM_ENABLE_ZSTD=OFF",
             ]
@@ -138,8 +144,11 @@ def build(max_build_jobs: int, additional_cmake_args=[]):
             stderr=subprocess.STDOUT,
             cwd=llvm_build_dir,
         ).decode()
+        command = ["cmake", "--build", ".", "-j", str(max_build_jobs)]
+        if targets:
+            command.extend(["--target", *targets])
         log += subprocess.check_output(
-            ["cmake", "--build", ".", "-j", str(max_build_jobs)] + NINJA_QUIET,
+            command + NINJA_QUIET,
             stderr=subprocess.STDOUT,
             cwd=llvm_build_dir,
         ).decode()
@@ -201,7 +210,8 @@ def alive2_check(src: str, tgt: str, additional_args: str):
                     and "0 failed-to-prove transformations" in out
                     and "0 Alive2 errors" in out
                 )
-                return (success, {"src": src, "tgt": tgt, "log": out})
+                return (success, {"src": src, "tgt": tgt, "log": out,
+                                  "additional_args": additional_args})
     except subprocess.CalledProcessError as e:
         return (False, str(e) + "\n" + decode_output(e.output))
 
@@ -331,6 +341,7 @@ def verify_test_group(repro: bool, input, type: str):
                         "args": args,
                         "name": name,
                         "body": body,
+                        "additional_args": subtest.get("additional_args"),
                         "result": res,
                         "log": log,
                     }

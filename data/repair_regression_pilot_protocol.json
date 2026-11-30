@@ -1,0 +1,45 @@
+{
+  "schema": 1,
+  "id": "repair-regression-feedback-dev-vertex-v1",
+  "archive": "vertex-v3c-records.tar.gz",
+  "archive_sha256": "1816300c90537d6a5c6598535b8dac51051dcea61e70d0c4552fdc820619cdb4",
+  "seeds": [
+    {
+      "bug": "167627",
+      "record": "results-vertex-v3c/167627.raw-structured.json",
+      "turn": 1
+    },
+    {
+      "bug": "116553",
+      "record": "results-vertex-v3c/116553.raw-structured.json",
+      "turn": 1
+    },
+    {
+      "bug": "173784",
+      "record": "results-vertex-v3c/173784.raw-structured.json",
+      "turn": 2
+    }
+  ],
+  "selection": "For each listed development bug, use the first FileCheck regression failure in the first raw-structured trial. Both arms receive the saved history through that patch.",
+  "arms": ["raw-regression-log", "structured-regression"],
+  "repeat": 2,
+  "replies_per_cell": 1,
+  "model": "gemini-3.1-flash-lite",
+  "llm_backend": "vertex",
+  "vertex_location": "global",
+  "profile_name": "vertex-regression",
+  "base_model_cutoff": "2023-12-31Z",
+  "endpoint_url_template": "https://aiplatform.googleapis.com/v1/projects/{project}/locations/global/publishers/google/models",
+  "temperature": 0.8,
+  "max_completion_tokens": 16384,
+  "request_options": {"thinking_level": "LOW"},
+  "api_limits": {
+    "max_prompt_tokens": 24576,
+    "max_output_tokens": 16384,
+    "max_usd": 0.45,
+    "input_usd_per_million": 0.25,
+    "output_usd_per_million": 1.5
+  },
+  "endpoint": "One returned edit must apply to the archived original excerpt and pass build, the Alive2 reproducers, and the selected LLVM regression suite.",
+  "analysis": "Descriptive development pilot on three previously studied bugs. Report all 12 cells, per-arm full passes, truncation and application failures, and provider-reported tokens."
+}

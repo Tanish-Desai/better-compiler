@@ -1,0 +1,517 @@
+\documentclass[conference]{IEEEtran}
+
+\usepackage{cite}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{array}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,fit,backgrounds,calc}
+\usepackage{algorithm}
+\usepackage[noend]{algpseudocode}
+\usepackage[hidelinks]{hyperref}
+\usepackage{url}
+
+\newcommand{\cn}[1]{\texttt{#1}}   % condition / code names
+
+\begin{document}
+
+\title{Reducing and Structuring Alive2 Counterexamples for Language-Model-Assisted Repair of LLVM Miscompilations}
+
+\author{%
+\IEEEauthorblockN{Abhyuday Vaish}
+\IEEEauthorblockA{Vellore Institute of Technology Chennai\\
+\texttt{abhyuday.vaish2024@vitstudent.ac.in}}
+\and
+\IEEEauthorblockN{Bhuvan Nayak}
+\IEEEauthorblockA{Vellore Institute of Technology Chennai\\
+\texttt{bhuvan.bharatnayak2024@vitstudent.ac.in}}
+\and
+\IEEEauthorblockN{Siddharth Sameer Nevgi}
+\IEEEauthorblockA{Vellore Institute of Technology Chennai\\
+\texttt{siddharth.sameer2024@vitstudent.ac.in}}
+\and
+\IEEEauthorblockN{Tanish Desai}
+\IEEEauthorblockA{Vellore Institute of Technology Chennai\\
+\texttt{tanish.somashekhar2024@vitstudent.ac.in}}
+}
+
+\maketitle
+
+\begin{abstract}
+Alive2 reports refinement violations in LLVM transformations as pairs of intermediate representation (IR) fragments and a verifier trace. We study how to reduce and present these witnesses for localized language-model repair of the LLVM pass. Our IR-aware reducer proposes joint edits to both sides and checks accepted edits with Alive2. On 24 LLVM bugs, a hybrid that starts with paired reduction gained 0.7 percentage points in mean compression over default sequential \texttt{llvm-reduce} at a 32-call ceiling (paired $p=0.388$). On another 18 bugs, we compared the paired reducer with trace seeds and path folding disabled against a focused LLVM pass list. At the prespecified eight-call ceiling, focused LLVM removed 25.6\% of instructions on average versus 8.1\% for paired reduction (paired $p=0.0063$). The median verifier costs including an independent recheck were nine and three calls, respectively. In a separate 192-run Gemini study, raw structured feedback yielded plausible repairs for 9 of 16 bugs within three trials, versus 8 with IR-aware structured feedback. The prespecified repair contrasts were inconclusive.
+\end{abstract}
+
+\begin{IEEEkeywords}
+compiler testing, translation validation, Alive2, counterexample reduction, program repair, large language models, LLVM
+\end{IEEEkeywords}
+
+%=====================================================================
+\section{Introduction}
+%=====================================================================
+
+When an LLVM middle-end pass miscompiles a function, Alive2 can often demonstrate the error. Given the IR before and after the pass, it searches for an input on which the target does not refine the source, and it reports that input together with the values computed by both sides~\cite{lopes2021alive2}. The repair loop of \emph{llvm-apr-benchmark} returns this report to the model after a failed patch~\cite{zheng2025aprbench}. The report is verbose relative to the information it conveys. It repeats the reproducer pair (the reproducer alone is 6 to 164 lines in the sample used here) and lists every value computed along the failing execution, most of which are unrelated to the violated refinement.
+
+Two lines of work suggest that the form of failure feedback matters. For the repair of ordinary programs, shortening a large failure-inducing test input before it enters the prompt has been reported to help~\cite{yang2026reducefix}, as has selecting the smallest failing counterexample from a pool~\cite{he2026pgs}. For compilers, recent work studies benchmarks and agent harnesses and reports low resolution rates on LLVM bugs~\cite{zheng2026harness,tian2026llvmbench}. These settings differ from ours: the feedback here is a \emph{verifier witness for an IR transformation}, while the artifact to repair is the \emph{C++ implementation of the pass}. We ask whether a witness reduced with IR structure and presented in labelled sections helps more than raw feedback. We measure the effect on repair separately from the cost and compression of the reducer itself.
+
+Within one harness version, the study varies the text supplied to the model from a failed Alive2 check. This includes the initial unpatched failure and later validation failures. Reduction and presentation are separate factors. The benchmark, Alive2, and the underlying repair-loop design are existing work. We contribute the following, described in Sections~\ref{sec:method} and~\ref{sec:impl}:
+\begin{itemize}
+\item a reducer for Alive2 counterexamples that edits source and target in tandem, builds dependency-closed candidates, seeds its search from the verifier's report, and accepts an edit only if an oracle confirms the violation;
+\item two baseline reducers, line-level delta debugging and a sequential wrapper around \texttt{llvm-reduce}, that provide different ways to construct candidate witnesses;
+\item a deterministic structured renderer that derives its sections from the IR and the verifier output without a second model; and
+\item a paired evaluation of verifier cost and compression on previously unused bugs, alongside a matched four-condition model repair study.
+\end{itemize}
+
+The evaluations answer two questions. First, how much compression does paired reduction achieve under the same Alive2 call ceiling as sequential reduction? Second, does the feedback produced by IR-aware reduction improve the number of bugs with a plausible model repair? We report a Qwen development snapshot, a completed Gemini repair study, and two reducer evaluations that run on CPU without a model.
+
+%=====================================================================
+\section{Background and Related Work}
+%=====================================================================
+
+\subsection{Refinement, translation validation, and counterexamples}
+
+LLVM IR is a typed, SSA-based representation whose semantics distinguish immediate undefined behavior (UB) from special values such as \texttt{poison} and \texttt{undef}~\cite{lopes2021alive2,llvmlangref}. Because optimizers exploit UB, correctness is defined as refinement rather than equivalence: the target may be more defined than the source or have fewer behaviors, but never less defined~\cite{lopes2021alive2}. Flags such as \texttt{nsw}, \texttt{nuw}, and \texttt{inbounds} impose additional semantic constraints and can produce poison when their required conditions are violated~\cite{llvmlangref}. Attaching a flag that the source does not justify can therefore break refinement; Alive2's authors report such a case involving \texttt{nsw}~\cite{lopes2021alive2}.
+
+Alive2 checks refinement between pairs of functions with an SMT solver. It unrolls loops to a user-chosen bound, so it can miss violations that require more iterations. It is designed to avoid false alarms, including by over-approximating unsupported features and declining to report a violation that depends on such an approximation~\cite{lopes2021alive2}. It performs the check as a sequence of simpler queries (UB, return domain, poison, undef, value equality, and memory), which supports detailed error messages. Its authors report 47 bugs found by running it over LLVM's unit tests, 28 of which had been fixed at the time of publication~\cite{lopes2021alive2}. Two properties matter for this work. First, a counterexample is a witness under Alive2's bounded semantics, so a reduction that preserves it preserves only that. Second, the printed report is a by-product of the solver query rather than a document written for a reader.
+
+\subsection{Three artifacts that get reduced, and one that gets repaired}
+
+Delta debugging shrinks a failing input by testing subsets and keeping those that still fail. Its \texttt{ddmin} variant stops at a 1-minimal input, from which no single element can be removed, and its authors note that knowledge of the input's structure makes it more effective~\cite{zeller2002dd}. Compiler testing requires reducers that respect validity. Yang et al.\ observed that existing delta-debugging variants for C programs introduced undefined behavior, which produced small programs that no longer demonstrated the bug, and they relied on checkers and manual work to avoid this~\cite{yang2011csmith}. \texttt{llvm-reduce} addresses the same need for IR. It runs delta passes at several granularities against a user-supplied interestingness script and keeps only candidates for which the script exits with status zero~\cite{llvmreducedoc}.
+
+The literature uses ``reduction'' for three distinct artifacts; we distinguish them explicitly.
+\begin{enumerate}
+\item \emph{Reducing a failing program or input} so that a developer or tool can see the bug. Examples are \texttt{ddmin}, \texttt{llvm-reduce}, and the reducers that users of Csmith depend on~\cite{zeller2002dd,yang2011csmith,llvmreducedoc}. The preserved property is that the program still crashes or miscompiles.
+\item \emph{Reducing a failing test input before it enters a repair prompt}. ReduceFix has a model generate a \texttt{ddmin}-based reducer for each task and accepts a reduction only if the buggy and reference programs still disagree on it. It reports a mean size reduction of 89.1\% over successful reductions, on failing inputs whose median size exceeds 1~MB, and pass@10 gains of up to 53.8\% relative to a prompt containing the original test. It also finds that shortening the input contributes more than adding output differences~\cite{yang2026reducefix}. The program under repair is a competitive-programming solution, and the reduced artifact is data that it consumes.
+\item \emph{Reducing a verifier witness}, the artifact studied in this paper. The witness is a pair of IR functions plus a report, and the preserved property is a specific refinement violation reported by Alive2. PGS is the nearest relative in the repair literature, but it works differently: it selects the failing counterexample with the fewest input tokens from a pool instead of editing a single counterexample. It reports that minimum-size selection outperformed median and maximum selection, with token count the most effective of three size proxies~\cite{he2026pgs}. Its tasks come from code-generation benchmarks and SWE-bench, not from compiler passes.
+\end{enumerate}
+What is \emph{repaired} differs again: in this study it is the LLVM C++ that produced the incorrect transformation, not the IR witness.
+
+\subsection{Language-model repair and the form of feedback}
+
+Conversational APR alternates patch generation with validation, incorporating earlier patches and validation feedback into subsequent turns rather than repeatedly sampling from the initial prompt~\cite{xia2023conversational}. Its feedback consists of test inputs, expected outputs, and error information, and it is evaluated on small programs from the Java and Python versions of QuixBugs. RepairAgent instead lets the model select tools and gather information, rather than following a fixed feedback loop~\cite{bouzenia2025repairagent}. A survey of 66 LLM-based repair systems classifies them by where the control logic resides: in model parameters, in prompts and context, in designer-specified workflows, or in model-directed control~\cite{yang2026survey}. The loop studied here is a fixed, designer-specified workflow. RepairLLaMA reports that the input and output code representations used for fine-tuning affect repair quality~\cite{silva2025repairllama}; because we do not fine-tune, this serves only as an analogy. In these systems the feedback consists of tests or properties over source programs. None of the work cited here uses a translation-validation counterexample as feedback or reduces one.
+
+The Qwen model used in our development runs also appears in recent repair studies. PAIR-Bench evaluates Qwen3-Coder-30B-A3B-Instruct on Python submissions using controlled hints about failing behavior~\cite{le2026pairbench}. Li et al.\ use the same model as the starting policy for reinforcement learning on compilation-repair tasks~\cite{li2026signal}. These studies support studying this model's response to feedback, but they do not supply an expected repair rate for LLVM miscompilations. Our experiment leaves the model weights unchanged and processes the verifier witness rather than training a repair policy or generating hints with another model.
+
+\subsection{Compiler repair benchmarks and harnesses}
+
+\emph{llvm-apr-benchmark} supplies real LLVM middle-end bugs. Each entry has a base commit, reproducer tests, hints, a reference patch, and a build-and-test harness. Miscompilations are checked with Alive2 or, for a few, with \texttt{lli}~\cite{zheng2025aprbench}. The benchmark's README reports 295 issues as of May 2025, whereas the copy vendored in our repository contains 491 issue files; we therefore use counts taken from the files (Section~\ref{sec:design}).
+
+The \emph{llvm-harness} paper builds a 334-bug benchmark and a tool-rich agent harness. It reports that resolution rates decrease by more than 35\% (on average 60\%) when the evaluated models are tested on its LLVM benchmark rather than on SWE-bench Verified. An expert review finds that a substantial share of benchmark-passing patches are invalid (more than 60\% for its best agent--model pair), which puts the true capability of its agents below 21\%~\cite{zheng2026harness}. LLVM-Bench contributes 423 tasks and an evaluation platform. It reports resolution below 5\% for retrieval-based configurations and below 11\% for agents, with patch invalidity and build failure as the dominant failure modes~\cite{tian2026llvmbench}. These studies differ in benchmark, model, and protocol, and their results are not comparable to each other or to ours. They matter here for two reasons. They show that the task is difficult enough that a feedback intervention could plausibly matter or plausibly be lost in noise, and they warn that passing a benchmark's checks does not certify a patch. The LLM Compiler models are trained on 546B tokens of LLVM-IR and assembly for optimization and disassembly tasks and are released under a bespoke license~\cite{cummins2024llmcompiler}. They indicate that models can be trained on IR text, but they are not repair models, and we do not use them.
+
+\subsection{Evaluation practice}
+
+Paired binary outcomes on a shared bug set are compared with McNemar's test in the \emph{llvm-harness} paper, which uses a one-sided test with $\alpha{=}0.05$ and reports the discordant matrix~\cite{zheng2026harness,mcnemar1947}. A code-generation study adjusts a family of McNemar tests with the Benjamini--Hochberg procedure and reports odds ratios~\cite{crupi2026slmjudge,benjamini1995fdr}. ReduceFix reports pass@$k$ computed from $n$ sampled patches per bug, treating the samples as drawn without replacement~\cite{yang2026reducefix}. A robustness benchmark reports that fine-tuned Java repair models lose over 50\% of their performance under some semantics-preserving transformations~\cite{rabbi2026hej}; we cite it only as a reason for caution about identifier changes (Section~\ref{sec:threats}).
+
+%=====================================================================
+\section{Problem Formulation and Research Questions}
+\label{sec:problem}
+%=====================================================================
+
+\textbf{Setting.} A bug $b$ consists of a base commit of LLVM, one or more reproducer tests run through \texttt{opt}, hints (components, file and line ranges, and the issue title), and a list of regression-test directories. A repair attempt edits a source window $W_b$ of one C++ file. The patched compiler is built and checked by the benchmark's \texttt{check\_full()} (Section~\ref{sec:success}). If the failing check is an Alive2 refinement failure, the benchmark produces a \emph{witness} $w=(\mathit{src},\mathit{tgt},\mathit{report})$. Here $\mathit{src}$ is the reproducer, $\mathit{tgt}$ is the IR printed by the patched \texttt{opt}, and $\mathit{report}$ is the output of \texttt{alive-tv}. A feedback function $\varphi_{r,s}(w)$ maps the witness to the text appended to the conversation, where $r\in\{\texttt{raw},\texttt{generic},\texttt{llvmreduce},\texttt{iraware}\}$ is the reduction and $s\in\{\texttt{plain},\texttt{structured}\}$ is the presentation. The \cn{baseline} condition replaces $\varphi$ with a fixed sentence stating that the transformation is incorrect. Failures that are not Alive2 refinement failures (build errors, lit failures, and an unmatched patch window) are passed through unchanged under every condition.
+
+\textbf{Development questions.} The initial factorial v2 design posed the following questions. Sections~\ref{sec:v3} and~\ref{sec:fresh-design} define the comparisons for the completed evaluations.
+\begin{itemize}
+\item \textbf{RQ1 (reducers).} How much do the reducers shrink witnesses, at what verifier cost, and how often do they fail to reduce?
+\item \textbf{RQ2 (reduction).} Does the proportion of bugs repaired differ between \cn{iraware-plain} and each of \cn{generic-plain} and \cn{llvmreduce-plain}?
+\item \textbf{RQ3 (presentation).} Does \cn{iraware-structured} repair a different proportion of bugs than \cn{iraware-plain}?
+\item \textbf{RQ4 (anchor).} Does any counterexample help, i.e., does \cn{raw-plain} differ from \cn{baseline}?
+\item \textbf{RQ5 (efficiency).} Do the conditions differ in the number of repair iterations (and thus rebuilds) required, and in verifier calls?
+\item \textbf{RQ6 (generalization).} Does disabling operand promotion change the outcomes of the \cn{iraware} conditions?
+\end{itemize}
+The directional hypotheses tested, in the order of RQ2--RQ4, are that \cn{iraware-plain} repairs more bugs than \cn{generic-plain}, that \cn{iraware-plain} repairs more bugs than \cn{llvmreduce-plain}, that \cn{iraware-structured} repairs more bugs than \cn{iraware-plain}, and that \cn{raw-plain} repairs more bugs than \cn{baseline}. These comparisons retain their original directions in the interim analysis.
+
+%=====================================================================
+\section{Proposed Method}
+\label{sec:method}
+%=====================================================================
+
+Fig.~\ref{fig:arch} shows where the layer sits in the adapted benchmark loop. The blue boxes are the feedback intervention; the remaining boxes show the repair and validation procedure held fixed within a harness version.
+
+\begin{figure*}[t]
+\centering
+\begin{tikzpicture}[
+  font=\footnotesize,
+  box/.style={draw, rounded corners=2pt, align=center, minimum height=11mm, minimum width=33mm, inner sep=3pt},
+  inh/.style={box, fill=black!6},
+  ours/.style={box, fill=blue!10},
+  arr/.style={-{Stealth[length=2mm]}, thick},
+  lbl/.style={font=\scriptsize, align=center}]
+\node[inh] (llm) {LLM\\(one conversation, $\le$4 turns)};
+\node[inh, right=10mm of llm] (patch) {replace source window $W_b$\\with the model's reply};
+\node[inh, right=10mm of patch] (check) {rebuild LLVM; \texttt{check\_full()}\\(reproducers via Alive2, then lit)};
+\node[inh, right=10mm of check] (wit) {Alive2 witness\\$(\mathit{src},\mathit{tgt},\mathit{report})$};
+\node[ours, below=14mm of wit] (red) {\textbf{reduction}\\\cn{raw} $\mid$ \cn{generic}\\\cn{llvmreduce} $\mid$ \cn{iraware}\\(oracle-gated)};
+\node[ours, left=10mm of red] (pres) {\textbf{presentation}\\\cn{plain} $\mid$ \cn{structured}\\(deterministic)};
+\node[inh, left=10mm of pres] (fb) {feedback text\\appended to the\\conversation};
+\draw[arr] (llm) -- (patch);
+\draw[arr] (patch) -- (check);
+\draw[arr] (check) -- node[above, lbl]{Alive2\\failure} (wit);
+\draw[arr] (wit) -- (red);
+\draw[arr] (red) -- (pres);
+\draw[arr] (pres) -- (fb);
+\draw[arr] (fb.west) -| (llm.south);
+\begin{scope}[on background layer]
+\node[draw=blue!50, dashed, rounded corners=3pt, fit=(red)(pres), inner sep=3mm, label={[font=\scriptsize]above left:counterexample layer (this work)}] {};
+\end{scope}
+\end{tikzpicture}
+\caption{The counterexample layer (blue) inside the adapted repair loop (grey). Reduction and presentation are separate factors. A passing check ends the run. Other failures (build, lit, unmatched window) bypass the layer. The \cn{baseline} condition substitutes a fixed sentence for an Alive2 counterexample. The initial prompt also includes feedback from the unpatched compiler.}
+\label{fig:arch}
+\end{figure*}
+
+\subsection{The preserved property: the oracle}
+
+Every reducer proposes a candidate pair and asks an oracle whether the violation survives. The oracle runs \texttt{alive-tv} on the candidate and compares the result with the violation reported for the original pair. That violation is described by the function name, the Alive2 error class (for example, ``Target is more poisonous than source''), and a coarse \emph{kind} of target-side outcome (poison, undef, UB, or a concrete wrong value) inferred from the report. Three strictness levels are defined:
+\begin{itemize}
+\item \cn{any\_failure}: some refinement failure is still reported, in any function;
+\item \cn{error\_class} (the default): a failure with the same error class is reported in the same function;
+\item \cn{error\_class\_and\_kind}: additionally, the target-side outcome kind matches.
+\end{itemize}
+
+A candidate that Alive2 cannot parse or type-check is rejected, as is a candidate whose run errors without reporting a violation. Matching an error class is weaker than preserving the original root cause or the original execution, because two different inputs or two different flags can trigger the same class in the same function. At \cn{any\_failure}, the reducer may drift onto an unrelated bug. A reduced witness is therefore a valid counterexample with the same error class in the same function. It is not a proof of equivalence with the original witness, and it is not guaranteed to be globally minimal.
+
+\subsection{Baseline reducers}
+
+\textbf{\cn{generic}.} The reduction units are the lines of both files. A variant of \texttt{ddmin} proposes subsets and complements, and each candidate is rendered by concatenating the surviving lines of each file. The reducer has no notion that the files are versions of one function, so candidates that contain lines from only one side are simply rejected. Relative to the original algorithm~\cite{zeller2002dd}, the implementation jumps directly to single-element granularity when no subset or complement succeeds, instead of doubling the number of chunks.
+
+\textbf{\cn{llvmreduce}.} \texttt{llvm-reduce} accepts one file and one interestingness test, so the pairing is supplied from outside. The wrapper first reduces the source with the target held fixed. It then reduces the target with the \emph{already reduced} source held fixed, and finally it checks the reduced pair together. The tool's own passes are unmodified. Each candidate spawns a separate process that runs the oracle and returns only an exit status, so the tool never sees the violation or the other file. This isolates ``understands IR'' from ``understands the counterexample.''
+
+\subsection{The IR-aware reducer}
+
+The reducer operates on a parsed model of the module (Section~\ref{sec:impl}) rather than on text. It differs from the baselines in three ways.
+
+\emph{Tandem editing.} Source and target are two versions of one function. Edits are applied to both and matched by SSA name, so that deleting a value on one side deletes the same-named value on the other.
+
+\emph{Dependency-closed candidates.} Instead of deleting lines, the reducer chooses a set of values to \emph{keep}. It then closes this set over def-use edges, the operands of terminators and returns, and the branch conditions of every block from which the kept values are reachable. Everything outside the closure is removed. This avoids dangling uses by construction. It does not guarantee a valid module, because type or phi-edge inconsistencies and parser misreads remain possible, which is why every candidate still goes to the oracle.
+
+\emph{Counterexample-derived seeds.} The verifier report provides three kinds of information. First, it supplies the \emph{seeds}, which are the values the reducer must keep: values whose trace values differ between source and target, values that are poison, undef, or UB on the target side, and values that appear only on the source side. The values returned by the source function are added to this set. Second, it records the \emph{executed blocks} on the source side, which determine the branch to fold. Third, it gives the \emph{type} of each value printed in the example and traces, which is used when a value is promoted to a parameter.
+
+\begin{table}[t]
+\caption{Passes of the IR-aware reducer, in application order. Every proposal is gated by the oracle.}
+\label{tab:passes}
+\centering\footnotesize
+\begin{tabular}{@{}p{2.75cm}p{4.75cm}@{}}
+\toprule
+Pass & Proposal \\
+\midrule
+\cn{dce} & delete values that no instruction reads, except seeds (up to 16 sweeps) \\
+\cn{fold-branches} & replace a conditional branch by an unconditional one to the successor that the source trace entered, when exactly one successor was entered \\
+\cn{prune-blocks} & delete blocks unreachable from entry, pruning \texttt{phi} edges \\
+\cn{simplify-cfg} & replace single-edge \texttt{phi}s by their value; splice a block into its sole unconditional predecessor (up to 32 steps) \\
+\cn{slice} & pin the seeds; \texttt{ddmin} over the remaining source values, each subset closed as above and applied to both sides \\
+\cn{promote-operands} & replace a non-seed, non-\texttt{phi} value defined on both sides by a fresh parameter of the trace's type, then delete dead producers \\
+\cn{drop-params} & remove parameters unused on both sides \\
+\cn{strip-flags} & \texttt{ddmin} over the \texttt{nsw}, \texttt{nuw}, \texttt{exact}, \texttt{inbounds}, \texttt{nneg}, \texttt{disjoint}, \texttt{samesign} and fast-math flags on either side \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:passes} lists the passes, and Algorithm~\ref{alg:iraware} gives the driver. Branch folding is unsound in general (for instance, when the condition is poison), which is one reason the oracle gates it.
+
+\textbf{Operand promotion generalizes the witness.} A fresh parameter may take any value of its type, so the reduced pair may describe an execution that the original program cannot reach. The oracle guarantees that the violation is preserved, but not that it remains relevant to the original bug. Promotion is therefore separately switchable (\texttt{--no-promotion}) and is the subject of the ablation in RQ6.
+
+\begin{algorithm}[t]
+\caption{IR-aware reduction (as implemented)}
+\label{alg:iraware}
+\begin{algorithmic}[1]
+\Require $\mathit{src},\mathit{tgt}$, parsed violation $R$ (function $f$), oracle $\mathcal O$ with budget $B$, flag \textsc{promote}, $\mathit{max\_rounds}{=}4$
+\State parse both modules; \textbf{if} parsing fails or $f$ is missing in either \textbf{return} unreduced with an error
+\State $\mathit{seeds}\gets$ diverging, target-poison/undef/UB, and source-only trace values $\cup$ values returned by $f_{src}$
+\State $\mathit{types}\gets$ value types in $R$;\; $\mathit{exec}\gets$ source-side blocks entered in $R$
+\State $S\gets(f_{src},f_{tgt})$;\; $\mathit{applied}\gets\emptyset$
+\For{$\mathit{round}=1$ \textbf{to} $\mathit{max\_rounds}$}
+  \State $\mathit{progress}\gets\textbf{false}$
+  \For{\textbf{each} pass $P$ \textbf{in} \cn{dce}, \cn{fold-branches}, \dots, \cn{strip-flags}}
+    \If{$\mathcal O$.exhausted} \textbf{break} \EndIf
+    \State $S'\gets P(S)$ \Comment{each accepted proposal: $\mathcal O(\textsc{render}(S'))$ preserves the violation}
+    \If{$S'\neq\bot$} $S\gets S'$;\; $\mathit{applied}\gets\mathit{applied}\cup\{P\}$;\; $\mathit{progress}\gets\textbf{true}$ \EndIf
+  \EndFor
+  \If{\textbf{not} $\mathit{progress}$ \textbf{or} $\mathcal O$.exhausted} \textbf{break} \EndIf
+\EndFor
+\If{$\mathit{applied}\neq\emptyset$ \textbf{and not} $\mathcal O(\textsc{render}(S))$} \textbf{return} the original pair \EndIf
+\State \Return $\textsc{render}(S)$
+\end{algorithmic}
+\end{algorithm}
+
+\subsection{Presentation}
+
+\textbf{Plain.} The text consists of ``Source:'' followed by the IR of the (possibly reduced) source, ``Target:'' followed by the target IR, and then Alive2's own report from the line ``Transformation doesn't verify!'' onward. The report includes the example input, the per-value traces for both sides, and the final values. When the pair was reduced, the report comes from re-running Alive2 on the reduced pair, so the trace describes the IR that is shown.
+
+\textbf{Structured.} The same IR pair is shown, followed by labelled sections: bug type, verification result, violated property, a diff of source and target keyed by SSA name rather than by line, critical values (the seeds), the dependency chain of the seeds in the source, the blocks entered, the counterexample input, the first divergences between source and target values, memory state when present, and an interpretation. The interpretation is a fixed template per Alive2 error class, filled with values from the report. Six error classes have templates, and other classes receive a one-sentence fallback. A further sentence names any flag that is present in the target and absent in the source. No text is produced by a model. Structured presentation is not information-neutral. It omits the per-value traces that the plain report contains, and it adds derived sections (the diff, the dependency chain, and the interpretation). Differences between \cn{plain} and \cn{structured} are therefore differences in both organization and content.
+
+\subsection{Fallbacks and stopping}
+
+Reduction returns the unreduced pair when parsing fails, the named function is absent, or a final check fails. In the evaluated version, exhausting the 400-call reducer budget can itself cause the final check to fail and discard progress. The renderer separately re-verifies a changed pair before using its refreshed trace. That call is outside the reducer's 400-call counter, so this setting is not a bound on all verifier work in a repair run.
+
+The IR-aware reducer stops after at most four rounds of the eight passes, when a round makes no progress, or when the budget is exhausted. It does not claim to reach a fixed point or a globally minimal witness. Within a pass, \texttt{ddmin} can reach a 1-minimal subset with respect to that pass's units if it is not interrupted. The \texttt{llvm-reduce} wrapper is additionally capped at 600~s of wall-clock time per side. Fallback causes and the size actually shown to the model must be inspected alongside accepted-pass counts.
+
+%=====================================================================
+\section{Implementation}
+\label{sec:impl}
+%=====================================================================
+
+\subsection{Evaluated v2 implementation}
+
+The implementation is the \texttt{ce} Python package and an adapted repair runner in the project repository~\cite{betterCompiler2026}. The evaluated harness is identified as \cn{repair-v2}; its code is anchored at commit \texttt{38b381b}. This draft uses the 205-record data snapshot at \texttt{73f2ba1} on branch \texttt{feat/h100-sweep}. Older Qwen2.5 runs, earlier Qwen3 runs, and the held-out development pilot are not pooled with it. The benchmark is a vendored copy of \emph{llvm-apr-benchmark} whose upstream commit is not recorded. The repository's build recipe pins Alive2 at \texttt{f9a4f02f}; the exact native binary and host package versions still require an environment capture from the H100 node.
+
+\textbf{Alive2 interface and parser.} \texttt{alive-tv} is invoked with \texttt{--disable-undef-input}, as in the benchmark, after \texttt{noalias} and \texttt{nofree} are removed from both files (the benchmark's own pre-pass). The parser splits the output at the separator line and reads the error class from the \texttt{ERROR:} line. It also reads the example, the two traces (including the \texttt{Jump to} annotations), the source and target values, and the memory-state blocks. Alive2's output format is not a documented interface. Anything unrecognized stays in the raw text, and output with no parseable section is reported as a tool error.
+
+\textbf{IR model.} The model is line-oriented and is not an LLVM parser. It separates the module preamble from function definitions and splits each function into parameters, blocks, and instructions, recording result names, opcodes, value operands, and label operands. Bracketed instructions that span several lines are joined. The repository's parse-and-print check preserves all 1{,}462 stored reproducer bodies after trailing newline characters are removed for comparison. This checks unchanged round trips, not the correctness of edits. Invalid candidates are normally rejected by the oracle, but error-class matching can still permit semantic drift. Source and target are paired by SSA name, which assumes corresponding values retain their names.
+
+\textbf{Feedback assembly.} After checking the unpatched compiler, the runner processes its failure into the initial user prompt. Later failures are processed in the same way. The adapter selects the first failing test; an Alive2 report receives the selected reduction and presentation, while other diagnostics pass through with an effectively nonbinding $10^9$-character cap. In v2, the reduction oracle and trace refresh omit the per-test \texttt{additional\_args} used by the benchmark's original check. Five sampled bugs carry such arguments: 126012, 114879, 91369, 180870, and 91957. For these bugs, the reduced witness may be checked under different unrolling settings. These records are retained and flagged; a correction cannot retrospectively change the feedback that was shown.
+
+\textbf{Repair loop.} The runner follows the benchmark's hint-based path. The system prompt asks for a small targeted LLVM repair that preserves unrelated optimizations and IR invariants. The first user turn states the bug type, primary component, issue title without its body, condition-specific feedback, and a C++ source window. The window comes from the first hinted file at the base commit, extends the hinted range by 30 lines on each side, and is expanded by a bounded brace-balancing heuristic. This heuristic is not a C++ parser and can still expose partial statements or functions.
+
+In v2, the reply must contain the full replacement window, including requested prefixes and suffixes. Extracted code is substituted for the original window. Before every proposal, the tree is reset to the base commit, so replies are relative to the original source rather than the preceding patch. The conversation retains previous proposals and feedback. Whitespace-normalized unchanged replies consume a turn, receive a fixed corrective message, and bypass building. An unmatched window also consumes a turn without validation. Other replies are built and checked. The v2 extraction and full-window protocol can turn incomplete or poorly formatted replies into invalid C++; these failures remain part of its measured outcome.
+
+\textbf{Model and serving.} We use \texttt{Qwen3-Coder-30B-A3B-Instruct}, a sparse model with 30.5B total and 3.3B activated parameters~\cite{qwen3coder30b}. The operator-reported server uses online FP8 quantization on an H100, vLLM 0.28.0, a 32{,}768-token maximum context, GPU-memory utilization 0.55, eager execution, and the FlashInfer sampler disabled. The client uses temperature 0.8 and a 300~s request timeout, with no explicit generation seed, \texttt{top\_p}, or completion-token limit. Effective server defaults and the exact checkpoint revision are not captured by the v2 manifest and remain to be archived. The manifest fixes the model alias, temperature, four-turn budget, oracle settings, prompt hash, and harness identifier. It therefore guards incompatible resumes but is not a complete model or toolchain provenance record.
+
+\textbf{Version history.} Earlier full-window prompts and models produced many unchanged replies. V2 adds a no-op guard, the brace heuristic, and a stronger instruction to make a targeted edit; all nine conditions use these changes. The excluded bug 115575 was used for a nine-condition v2 pilot. It is a development check, not an additional evaluation bug. The original draft's 45 passing and 18 skipped tests describe an earlier source snapshot; those counts do not certify the current native experiment.
+
+\subsection{Revised v3 implementation}
+
+A revised v3 implementation forwards per-test verifier arguments, uses strict response parsing and atomic search/replace edits, rejects length-truncated completions, and sets an 8{,}192-token output limit. It also avoids unconsumed terminal feedback, caches previously verified candidate pairs, reserves a final validation call for LLVM-reduce, checks the refreshed failure class, and records the witness actually shown after fallback. The v3c runner repeats the original C++ excerpt on revision turns. Each candidate is applied to the unpatched tree. The renderer checks that a changed pair still triggers the same function and error class before using its diagnostic. The completed v3c experiment and its retained calibration records are described in Section~\ref{sec:v3}.
+
+%=====================================================================
+\section{Experimental Design and Evaluation Protocol}
+\label{sec:design}
+%=====================================================================
+
+The v2 development design specifies 24 bugs, three trials, and nine conditions. Its dated repository protocol defines four primary comparisons before the runs. The v3c repair study and the two reducer evaluations have their own versioned protocols and analysis panels.
+
+\subsection{Population}
+
+\begin{table}[t]
+\caption{From the full benchmark to the sample, counted from the vendored dataset files.}
+\label{tab:funnel}
+\centering\footnotesize
+\begin{tabular}{@{}p{0.82\columnwidth}r@{}}
+\toprule
+Stage & Bugs \\
+\midrule
+Dataset files (crash 340, miscompilation 142, hang 9) & 491 \\
+Miscompilations checked with Alive2 (7 are \texttt{lli}-only) & 135 \\
+\ldots\ with \texttt{is\_single\_func\_fix} (eligible subset) & 100 \\
+\ldots\ minus bootstrap bug 115575 (sampling pool) & 99 \\
+Sample: 8 per tier, tiers of 33 & 24 \\
+Interim complete panel (3 trials, all 9 conditions) & 7 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A bug is eligible if it is a miscompilation, every reproducer is checked by Alive2 rather than \texttt{lli}, and the reference fix touches one function. The counterexample conditions require the first filter, and the runner skips multi-function fixes. The pool excludes bug 115575, which was used during harness development. The pool is sorted by hint-region size (the number of lines covered by the bug-location hints), then by reproducer size, then by identifier, and it is cut into three tiers of 33 bugs. Within each tier, bugs are drawn round-robin across the first hinted component, so that InstCombine (45 of the 100 eligible bugs) does not dominate. The procedure is deterministic, and re-running the selection script reproduces the committed list. The tier labels in the repository (easy, medium, hard) describe the size of the hint region and reproducer, not measured difficulty for any model.
+
+The sample has 16 distinct primary component labels, one of which is a placeholder for a bug with no component hint. Eleven of the 24 bugs have knowledge cutoffs in 2025 or 2026. The available v2 results cover a subset of that planned sample. The runner requires reproduction at the base commit.
+
+\subsection{Conditions}
+
+\begin{table}[t]
+\caption{The nine conditions. The \cn{baseline} condition receives a fixed sentence and no counterexample.}
+\label{tab:conditions}
+\centering\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Reduction & \cn{plain} & \cn{structured} \\
+\midrule
+(none) & \cn{baseline} & --- \\
+\cn{raw} & \cn{raw-plain} & \cn{raw-structured} \\
+\cn{generic} & \cn{generic-plain} & \cn{generic-structured} \\
+\cn{llvmreduce} & \cn{llvmreduce-plain} & \cn{llvmreduce-structured} \\
+\cn{iraware} & \cn{iraware-plain} & \cn{iraware-structured} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\textbf{Held constant.} Within v2, every condition uses the same model, prompt template apart from feedback, source window, four-turn limit, oracle budget of 400, \cn{error\_class} strictness, and temperature. Feedback length and content differ by design. Other failure types follow the same handling policy, although their diagnostic text varies with each proposal. Earlier Alive2 evidence remains in the conversation during later build or lit failures. LLM sampling is not seeded.
+
+\subsection{Procedure and budget}
+
+The main design contains 648 runs: 24 bugs by 9 conditions by 3 trials. The planned promotion-disabled ablation adds 144 runs and is not yet available in this snapshot. A run permits four model replies; unchanged or unapplied replies bypass building, applied replies reach the build stage, and lit runs only after the reproducers pass. The runner uses bug-major order to reuse incremental builds and compiler caches. The reported build concurrency is 64 jobs; compilation and lit run on CPUs rather than the H100 inference device.
+
+Records are written atomically. Resume skips a valid completed run: an early success, or a run that exhausted its reply budget without an endpoint-error flag. Endpoint failure before the first reply leaves the cell empty; later endpoint failures are flagged and treated as incomplete on resume. Failed unpatched builds stop the sweep as setup failures. Final comparisons require the same bugs and all three completed trials per compared condition; missing or infrastructure-interrupted cells are not silently treated as model failures.
+
+\subsection{Success criterion}
+\label{sec:success}
+
+A run succeeds on the first turn at which the benchmark's \texttt{check\_full()} returns true. That function performs three steps. (i) It builds LLVM with CMake and Ninja in \texttt{RelWithDebInfo} mode with assertions enabled, for the X86, RISCV, AArch64, SystemZ, Hexagon, PowerPC, and NVPTX targets. (ii) It runs every reproducer test through \texttt{opt} and requires Alive2 to report zero incorrect transformations, zero failed-to-prove transformations, and zero errors. (iii) It checks out the \texttt{llvm/test} tree of the fix commit and runs \texttt{llvm-lit} over the directories listed for that bug (one directory for 23 of the 24 sampled bugs and four for bug 114879), stopping at the first failure, with a 300~s limit.
+
+This is a plausibility criterion, bounded by Alive2's unroll limit and by the listed test directories. It is not a proof of correctness and does not cover the whole LLVM regression suite. Because the \emph{llvm-harness} expert review found benchmark-passing patches that were invalid~\cite{zheng2026harness}, we call a passing patch \emph{plausible}. Manual assessment of the candidate's semantics and optimization preservation remains necessary before describing a harness pass as a confirmed correct repair.
+
+\subsection{Metrics}
+
+The primary outcome is the bug-level success indicator \emph{pass@3}: a bug counts as repaired under a condition if at least one of its three completed trials succeeds. Here pass@3 denotes this observed per-bug indicator. When all three trials of a cell exist, it coincides with the unbiased pass@$k$ estimator for $n=k=3$~\cite{yang2026reducefix}, but it is not an estimate from a larger sample. \emph{Pass@1}, the fraction of individual runs that succeed, is reported alongside it. One run permits four replies, so pass@1 is not a first-reply success rate. The bug is the unit of analysis: repeated trials do not add independent bugs. Interim repair comparisons use the common panel with all three trials under every condition. The secondary measures are as follows.
+\begin{itemize}
+\item Iterations to repair (LLM turns until success) and the build and verifier-call counts that scale with it. Runs that do not succeed are censored at the iteration limit, so the repository's unconditional mean is not by itself an efficiency estimate. The analysis of this measure is not specified in the repository.
+\item Reducer measures: instructions, lines, blocks, values, and characters in the witness actually shown; oracle calls; accepted and rejected candidates; tool failures; and seconds. Accepted-pass names alone do not establish size reduction.
+\item LLM prompt and completion tokens as reported by the server, and an \emph{estimated} feedback size (characters divided by four), which is used only to compare conditions.
+\item Recorded wall-clock time, which is descriptive. V2 still constructs feedback after the final failed reply, although no model turn consumes it. Per-turn feedback totals omit this terminal work and may undercount oracle activity.
+\end{itemize}
+
+\subsection{Inference}
+
+Four comparisons are primary, each in a direction stated beforehand: \cn{iraware-plain} versus \cn{generic-plain}, \cn{iraware-plain} versus \cn{llvmreduce-plain}, \cn{iraware-structured} versus \cn{iraware-plain}, and \cn{raw-plain} versus \cn{baseline}. For a pair, let $b$ be the number of bugs repaired only under the hypothesized-better condition and $c$ the number repaired only under the other. The exact one-sided McNemar test conditions on $n=b+c$ and uses the binomial tail
+\begin{equation}
+p=\sum_{i=b}^{n}\binom{n}{i}2^{-n}.
+\end{equation}
+The four $p$-values are adjusted together with the Benjamini--Hochberg procedure~\cite{benjamini1995fdr} at $\alpha=0.05$. For every comparison, the analysis script also prints the repaired counts, $b$, $c$, the paired difference in proportions, an odds ratio, and a two-sided $p$-value. We report $b$, $c$, and the difference regardless of the $p$-value, and we do not read a non-significant result as evidence of no effect. The other 32 pairs are exploratory and are reported uncorrected and descriptively. The ablation compares each \cn{iraware} condition with itself under promotion on and off, as a separate family of two tests. The script tests the one-sided hypothesis that promotion on is better, so a benefit of disabling promotion would not be detected by that test.
+
+Fewer than five discordant bugs cannot yield $p<0.05$ one-sided at any split, and $n=24$ limits power. Under assumed per-attempt rates of 0.12--0.35 and a per-bug difficulty multiplier, the repository's simulation gives power between roughly 0.10 and 0.57 at three trials. The assumptions are the authors' and are based on reported frontier-agent rates rather than on data from this setup. The comparison is therefore best read as a pilot-scale screen. Conditions should have equal numbers of trials before pass@3 is compared.
+
+\subsection{Completed v3c repair study}
+\label{sec:v3}
+
+The four conditions are raw plain, raw structured, sequential \texttt{llvm-reduce} with structured feedback, and IR-aware reduction with structured feedback. We used \texttt{gemini-3.1-flash-lite} via the Vertex global endpoint, at temperature 0.8, LOW thinking, and an output ceiling of 8,192 tokens including thinking. Each bug had three trials per condition and at most four replies per trial. The condition order rotates by bug and trial. The reducer ceiling was 400 calls per feedback event. A successful trial meets the build, reproducer, and selected regression checks in Section~\ref{sec:success}.
+
+The resolved protocol retained the structure of the 16-bug medium and hard tiers. Bug 91369 timed out under the verifier, and bug 179613 did not yield an eligible Alive2 witness during preflight. The resolved cohort substituted eligible cases 78621 and 116553, respectively. The archived amendment records 36 completed trials carried over from the previous protocol after matching the treatment and settings. Bug 115149 had also appeared in earlier diagnostics. The completed panel contains 192 trials. The three prespecified contrasts use one-sided exact McNemar tests with Benjamini--Hochberg correction. The pairs are IR-aware structured versus raw structured, IR-aware structured versus LLVM-reduced structured, and raw structured versus raw plain.
+
+\subsection{Fresh reducer evaluation}
+\label{sec:fresh-design}
+
+A second protocol, fixed in commit \texttt{fc8c671}, measures compression on real initial witnesses from previously unused bugs. It excludes IDs in earlier repair plans and results, including listed reserves. The remaining eligible benchmark cases are stratified by reproducer line count and ordered deterministically across components. We take the first eight eligible cases from each of three size tiers. We build \texttt{opt} at each bug's unpatched base commit and require its first failing reproducer to yield one named Alive2 violation without verifier errors or unresolved proofs. Each method receives the same witness, original verifier arguments, and independent output check.
+
+The primary comparison uses a ceiling of 32 reducer calls for both source-first sequential \texttt{llvm-reduce} and the hybrid. Both sequential stages use the default LLVM reduction passes. The hybrid first spends up to eight calls on paired reduction. It uses the paired output as the starting point for sequential reduction only if the pair has fewer instructions. The sequential stage receives any remaining calls. The output is chosen by instruction count with character count as a tie breaker. The balanced secondary comparison caps the source phase at half the available search calls after reserving the final pair check and gives the remaining calls to the target. We also record the standalone paired reducer with operand promotion enabled and disabled.
+
+The endpoint is the fraction of original source and target instructions removed. An output receives credit only if a fresh check returns one violation with the same function and error class and no errors or unresolved proofs. An unverified output receives zero credit. The original check, diagnostic refresh, and independent output check are recorded outside the reducer ceiling. The primary comparison uses a two-sided exact paired sign test on instruction-count differences. The prespecified success rule requires $p<0.05$ in the direction of improvement and a mean paired gain of at least five percentage points. The balanced comparison is descriptive.
+
+\subsection{Held-out comparison by verifier budget}
+\label{sec:frontier-design}
+
+The protocol in commit \texttt{749ecad} fixes a separate sample of 18 unseen witnesses. It excludes the earlier fresh cohort and bugs set aside for the repair studies, and takes the first six eligible cases from each of three reproducer-size tiers. The two methods are paired reduction with trace seeds and executed-path folding disabled, and source-first sequential \texttt{llvm-reduce} restricted to instruction, block, CFG, argument, operand-to-argument, and flag passes. Operand promotion remains enabled in the paired arm. Both configurations were selected on development data.
+
+We run independent searches at ceilings of 4, 8, 16, and 32 reducer calls on each pair. We use the same instruction-removal endpoint and fresh-check rule as in Section~\ref{sec:fresh-design}. One independent postcheck sits outside each ceiling, and the initial verifier check is shared. The eight-call ceiling is primary, with a two-sided exact sign test and a five-point minimum mean gain for paired reduction. The other ceilings are descriptive.
+
+%=====================================================================
+\section{Results}
+%=====================================================================
+
+\subsection{Qwen development snapshot}
+
+The archived v2 snapshot contains 205 trials across eight bugs. Seven bugs completed all nine conditions and three trials. Raw structured feedback yielded plausible repairs on two of those seven bugs. IR-aware plain feedback did so on one, and IR-aware structured feedback on zero. The response interface and coverage limited interpretation. Of 810 recorded replies, 87 returned unchanged code and 467 of 723 build attempts failed. The project archive retains the matched tables and failure audit for this development snapshot.
+
+\subsection{Gemini v3c repair outcomes}
+
+\begin{table}[t]
+\caption{Plausible repairs in the completed v3c panel. Pass@3 counts bugs with at least one passing trial.}
+\label{tab:v3c-repair}
+\centering\footnotesize
+\begin{tabular}{@{}lrr@{}}
+\toprule
+Feedback & Passing trials & Pass@3 \\
+\midrule
+Raw plain & 13/48 & 7/16 \\
+Raw structured & 22/48 & 9/16 \\
+Sequential reduction, structured & 11/48 & 6/16 \\
+IR-aware reduction, structured & 16/48 & 8/16 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Table~\ref{tab:v3c-repair} summarizes the 192 complete trials. Compared with raw structured feedback, IR-aware structured feedback had zero exclusive successes and one exclusive failure ($p_{\mathrm{BH}}=1.000$). Compared with sequentially reduced structured feedback, it had four exclusive successes and two exclusive failures ($p_{\mathrm{BH}}=0.516$). Raw structured versus raw plain had two exclusive successes and zero exclusive failures ($p_{\mathrm{BH}}=0.516$). Thus the prespecified analysis found no significant repair gain in any contrast. Across all conditions, 62 trials passed full validation. Another 63 trials passed the reproducer at least once and ended without passing full validation. Of 620 recorded model replies, 189 were truncated at the output limit.
+
+\subsection{Fresh witness compression}
+
+\begin{table}[t]
+\caption{Fresh witness compression on 24 LLVM bugs. Calls are medians, including refresh and independent postcheck but excluding the shared establishment call.}
+\label{tab:fresh-reducers}
+\centering\footnotesize
+\begin{tabular}{@{}lrrr@{}}
+\toprule
+Method & Mean removed & Shrunk & Calls \\
+\midrule
+IR-aware only & 8.6\% & 10/24 & 4.5 \\
+Sequential & 8.9\% & 6/24 & 34 \\
+Hybrid & 9.6\% & 10/24 & 33 \\
+Balanced sequential & 4.2\% & 2/24 & 34 \\
+Balanced hybrid & 10.3\% & 10/24 & 33 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+All 24 witnesses reproduced at their original revisions. The first eight cases in every tier passed eligibility, so no reserves were needed. All 192 output checks passed across the eight reducer and control variants. The cohort's median initial witness contained eight instructions. Table~\ref{tab:fresh-reducers} reports the compression and verifier costs of the main variants. Standalone IR-aware reduction used fewer verifier calls on all 24 witnesses than source-first sequential reduction. It returned fewer instructions on seven witnesses, tied on twelve, and returned more on five. The mean fractions removed were 8.6\% and 8.9\%, respectively. Observed median pipeline and postcheck times were 0.19~s and 10.43~s, based on one timing run per method and case. With operand promotion disabled, the standalone reducer shrank four witnesses, compared with ten with promotion enabled.
+
+Against source-first sequential reduction, the hybrid returned fewer instructions on eight witnesses, tied on twelve, and returned more on four. The mean gain was 0.7 percentage points and the median paired gain was zero ($p=0.388$). The result fell short of both parts of the success criterion. With the balanced allocation, the hybrid won on eight witnesses, tied on fifteen, and lost on one. The mean gain was 6.1 points and the median paired gain was zero. The balanced baseline itself removed fewer instructions on average than the source-first baseline. Its larger paired gain therefore describes the effect of this particular budget allocation.
+
+\subsection{Held-out compression against focused LLVM passes}
+
+The first six candidates in each tier passed screening. All 144 outputs passed the independent verifier check. At the primary eight-call ceiling, focused LLVM left fewer instructions on 11 witnesses, tied on six, and left more on one. The mean difference was 17.6 percentage points in favor of focused LLVM ($p=0.0063$). The paired reducer returned the same instruction count on each witness across all four ceilings. Focused LLVM removed more instructions on average at every tested ceiling (Table~\ref{tab:frontier}).
+
+\begin{table}[t]
+\caption{Held-out comparison on 18 witnesses. Call counts include one independent postcheck per output.}
+\label{tab:frontier}
+\centering\footnotesize
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+ & \multicolumn{2}{c}{Mean removed} & \multicolumn{2}{c}{Median calls} \\
+\cmidrule(lr){2-3}\cmidrule(l){4-5}
+Ceiling & Paired & Focused & Paired & Focused \\
+\midrule
+4  & 8.1\% & 21.9\% & 3 & 5 \\
+8  & 8.1\% & 25.6\% & 3 & 9 \\
+16 & 8.1\% & 26.5\% & 3 & 17 \\
+32 & 8.1\% & 31.0\% & 3 & 33 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+%=====================================================================
+\section{Discussion}
+%=====================================================================
+
+The standalone paired pass used fewer verifier calls than the default source-first wrapper at the observed stopping points. A comparison at matched compression would measure how much verifier work each method needs to achieve the same reduction. In the development replay, increasing the sequential ceiling from 32 to 400 calls raised the number of witnesses it shortened from ten to sixteen, while standalone IR-aware stopped below 32 calls on every witness in that panel.
+
+An exploratory replay reused the 24 fresh pairs with the original verifier binaries. At a 32-call ceiling, a focused sequential pass list removed 42.8\% of instructions on average, versus 8.9\% for the default pass list. The focused list left fewer instructions on 20 witnesses and tied on four. Both used a median of 33 calls including the independent postcheck. Disabling trace-derived seeds and path-based branch folding increased paired mean removal from 8.6\% to 14.4\%. All 120 outputs met the same-function, same-error-class criterion. These results motivated the method choices for the held-out comparison.
+
+The held-out results show a tradeoff at the tested ceilings. The paired reducer used fewer calls, and focused LLVM removed more instructions. At the smallest ceiling, a difference of two median calls corresponded to a 13.8-point difference in mean instruction removal. Costs at matched compression and ceilings below four calls remain open.
+
+The repair traces also show why compression deserves its own outcome. On bug 116553 the paired reducer shortened the witness from 23 to three instructions, yet none of the three IR-aware structured trials passed full validation. All three raw structured trials passed. One IR-aware proposal passed the reproducer and then failed an existing loop optimization check. This case illustrates the gap between preserving an Alive2 diagnostic in a reduced pair and giving the model enough context to preserve an unrelated optimization.
+
+%=====================================================================
+\section{Threats to Validity and Limitations}
+\label{sec:threats}
+%=====================================================================
+
+The development audit identifies response-interface and coverage limits. The completed studies measure the revised harness and reducer on their respective cohorts.
+
+\textbf{Witness generalization.} Operand promotion can yield witnesses that describe unreachable executions. The fresh experiment includes a reducer-only comparison with promotion disabled. The comparison measures compression and verifier cost and leaves semantic relevance open.
+
+\textbf{What the oracle preserves.} Equal error class in the same function does not imply equal root cause. The default strictness level was chosen as a compromise, results at other levels are not comparable, and only one level is planned.
+
+\textbf{Bounded verification.} A reduced witness is a counterexample under the same bounded semantics, and the oracle cannot detect violations that require more loop iterations than Alive2's unroll bound. The omitted \texttt{additional\_args} on five sampled bugs (Section~\ref{sec:impl}) is a specific instance of this limitation in the present snapshot.
+
+\textbf{Parser and model coverage.} The IR model is line-oriented, and the round-trip check does not test edits. When a parser error produces invalid IR or destroys the preserved violation, the oracle rejects the candidate, which typically turns the error into a missed reduction. However, because the oracle preserves an error class rather than semantic equivalence to the original witness, undetected semantic drift remains possible. Missed reductions make \cn{iraware} resemble \cn{raw} on the affected bugs. Unreduced fallbacks will be counted in the results.
+
+\textbf{Reduction failures and budget.} In v2, budget exhaustion could prevent the concluding oracle check and discard progress. The later implementation caches accepted candidates and reserves a concluding call in the sequential wrapper. The call ceilings still allow different search patterns: the \texttt{llvm-reduce} wrapper counts its subprocess calls against the same budget and additionally has a wall-clock cap that the other reducers lack.
+
+\textbf{Source and target name matching.} Tandem editing and the structured diff assume that names correspond between the reproducer and the IR printed by the patched \texttt{opt}. Renumbered unnamed values or renamed instructions would appear as unrelated additions and removals. Only the target function with the reported name is reduced, and other functions in the module are left untouched.
+
+\textbf{Prompt length and content.} Conditions differ in prompt length by construction. The \cn{generic} condition controls for length only if it actually shortens the prompt. The fresh measurements describe the initial witness only, before any model edits. In addition, \cn{structured} changes content as well as layout. Length is estimated as characters divided by four.
+
+\textbf{Treatment reach.} Initial Alive2 feedback and later refinement failures are treated. Build and lit diagnostics are passed through without a useful length cap; they can dominate later conversation context. A compilation-failure turn still retains the earlier treatment in its history.
+
+\textbf{Model dependence and sampling.} V2 uses one Qwen model and temperature 0.8. The client does not set \texttt{top\_p} or an output limit, and the exact checkpoint and server defaults remain to be archived. The effect may depend on model scale and training; three trials do not remove generation noise.
+
+\textbf{Benchmark contamination.} The sampled bugs date from 2024-02 to 2026-02, so a model trained afterward may have seen the fixes. The harness records a self-declared model cutoff date that it does not verify, and we therefore make no claim about contamination-free evaluation. Contamination affects all conditions for a given bug, but it could produce a ceiling at which no condition is discordant.
+
+\textbf{Localization hints.} The window is built from the benchmark's bug-location hints, which the benchmark describes as best-effort and which appear to be derived from the reference fix. The prompt also includes the issue title, which for some sampled bugs names the faulty flag or pass. The experiment therefore measures repair given a localized window, not autonomous localization. The brace-balancing heuristic does not guarantee statement or function boundaries, so a model can receive a partial function even in v2.
+
+\textbf{Validation scope.} The \texttt{check\_full()} function bounds success as described in Section~\ref{sec:success}, and the Alive2 check passes only on the reproducers that the benchmark lists. A patch can be plausible and still incorrect, as the \emph{llvm-harness} review found in its own setting~\cite{zheng2026harness}.
+
+\textbf{Departures from the inherited loop.} The runner differs from the benchmark's example loop (Section~\ref{sec:impl}). In particular, the \cn{raw-plain} condition does not reproduce the benchmark's prompt exactly, and the resulting rates are not comparable to published rates for the benchmark.
+
+\textbf{Naming effects.} The reducer introduces parameter names of the form \texttt{\%ce.argN}. We know of no evidence on the effect of such names on models for IR. Evidence from Java repair shows sensitivity to renaming for fine-tuned models~\cite{rabbi2026hej}, but it need not transfer to this setting.
+
+\textbf{Statistical resolution.} Sixteen paired repair bugs and reduction cohorts of 24 and 18 witnesses limit precision. Ties further reduce the number of informative sign-test comparisons. The balanced reducer contrast was declared secondary. The exploratory choice of focused passes and guidance settings precedes the disjoint 18-witness comparison.
+
+\textbf{Scope.} The evaluations concern single-function LLVM miscompilations checked with Alive2. The repair study evaluates one hosted model under a fixed localized edit interface. The fresh reducer study uses unpatched witnesses and one timing measurement per method and bug. Its cost figures describe this implementation and toolchain.
+
+\textbf{Artifacts.} The project repository archives the v3c trial records at commit \texttt{fbc772d}, the fresh reducer report at \texttt{520e08d}, the exploratory replay at \texttt{ecd51cc}, and the held-out budget comparison at \texttt{32068b7}. The reducer reports record per-case outputs, independent checks, and tool identities~\cite{betterCompiler2026}.
+
+%=====================================================================
+\section{Conclusion}
+%=====================================================================
+
+We evaluated paired reduction and sequential LLVM reduction for Alive2 witnesses. On 18 held-out witnesses, paired reduction used a median of three verifier calls and removed 8.1\% of instructions on average at the eight-call ceiling. Focused LLVM used a median of nine calls and removed 25.6\%. These results quantify the cost of the additional compression on this cohort. In the separate model repair study, the IR-aware condition yielded plausible repairs for eight bugs versus nine with raw structured feedback, and the repair contrasts remained inconclusive.
+
+\bibliographystyle{IEEEtran}
+\bibliography{references}
+
+\end{document}
